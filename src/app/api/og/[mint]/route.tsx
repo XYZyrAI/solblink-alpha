@@ -4,7 +4,7 @@ import { CoinGeckoAnalystClient } from '@/lib/coingecko-analyst';
 import { formatCompactUsd } from '@/lib/risk-scoring';
 import { isValidSolanaAddress } from '@/lib/solana-onchain';
 
-export const dynamic = 'force-dynamic';
+export const runtime = 'edge';
 
 export async function GET(
   _request: NextRequest,
@@ -12,13 +12,15 @@ export async function GET(
 ) {
   const { mint } = await context.params;
   let symbol = 'TOKEN';
-  let name = isValidSolanaAddress(mint) ? `${mint.slice(0, 6)}...${mint.slice(-4)}` : 'Solana Asset';
+  let name = isValidSolanaAddress(mint)
+    ? `${mint.slice(0, 6)}...${mint.slice(-4)}`
+    : 'Solana Asset';
   let priceText = '$0.00';
-  let liqText = '—';
-  let fdvText = '—';
-  let volText = '—';
+  let liqText = 'N/A';
+  let fdvText = 'N/A';
+  let volText = 'N/A';
   let gtText = 'Pending';
-  let holderText = '—';
+  let holderText = 'N/A';
   let riskLabel = 'MODERATE LIQUIDITY';
   let riskColor = '#38bdf8';
 
@@ -38,8 +40,9 @@ export async function GET(
       liqText = formatCompactUsd(reserve);
       fdvText = formatCompactUsd(tok?.fdv_usd ? Number(tok.fdv_usd) : null);
       volText = formatCompactUsd(Number(tok?.volume_usd?.h24 ?? 0));
-      gtText = info?.gt_score != null ? `${info.gt_score.toFixed(0)} / 100` : 'Pending';
-      holderText = holders ? `${holders.top10HoldersPct}%` : '—';
+      gtText =
+        info?.gt_score != null ? `${info.gt_score.toFixed(0)} / 100` : 'Pending';
+      holderText = holders ? `${holders.top10HoldersPct}%` : 'N/A';
 
       if (reserve >= 250_000) {
         riskLabel = 'DEEP LIQUIDITY';
@@ -54,6 +57,15 @@ export async function GET(
     }
   }
 
+  const metrics = [
+    { label: 'POOL LIQUIDITY', val: liqText },
+    { label: '24H VOLUME', val: volText },
+    { label: 'GT TRUST SCORE', val: gtText },
+    { label: 'TOP-10 HOLDERS', val: holderText },
+    { label: 'FULLY DILUTED', val: fdvText },
+    { label: 'ROUTER', val: 'Jupiter V1' },
+  ];
+
   return new ImageResponse(
     (
       <div
@@ -63,64 +75,72 @@ export async function GET(
           display: 'flex',
           flexDirection: 'column',
           justifyContent: 'space-between',
-          padding: '44px',
-          backgroundColor: '#060910',
-          backgroundImage:
-            'radial-gradient(circle at 10% 10%, rgba(153,69,255,0.28), transparent 45%), radial-gradient(circle at 90% 15%, rgba(20,241,149,0.22), transparent 45%)',
+          padding: '42px',
+          background: 'linear-gradient(135deg, #0f172a 0%, #060910 55%, #071f1a 100%)',
           color: '#f8fafc',
-          fontFamily: 'sans-serif',
         }}
       >
-        {/* Top Badge Row */}
         <div
           style={{
             display: 'flex',
             justifyContent: 'space-between',
             alignItems: 'center',
+            width: '100%',
           }}
         >
           <div
             style={{
               display: 'flex',
               alignItems: 'center',
-              gap: '10px',
               fontSize: '20px',
-              fontWeight: 800,
+              fontWeight: 700,
               color: '#8DC63F',
             }}
           >
-            <span>SOLBLINK ALPHA</span>
-            <span style={{ color: '#64748b', fontSize: '16px', fontWeight: 600 }}>
-              × CoinGecko Analyst
-            </span>
+            {`SOLBLINK ALPHA x CoinGecko Pro`}
           </div>
           <div
             style={{
+              display: 'flex',
               padding: '6px 14px',
-              borderRadius: '999px',
+              borderRadius: '24px',
               border: `2px solid ${riskColor}`,
               color: riskColor,
-              fontSize: '15px',
-              fontWeight: 800,
+              fontSize: '14px',
+              fontWeight: 700,
             }}
           >
             {riskLabel}
           </div>
         </div>
 
-        {/* Center Hero Token + Price */}
-        <div style={{ display: 'flex', flexDirection: 'column', gap: '8px' }}>
-          <div style={{ fontSize: '54px', fontWeight: 900, letterSpacing: '-1px' }}>
-            ${symbol}
-          </div>
-          <div style={{ fontSize: '22px', color: '#94a3b8' }}>
-            {name.slice(0, 34)}
+        <div style={{ display: 'flex', flexDirection: 'column' }}>
+          <div
+            style={{
+              display: 'flex',
+              fontSize: '54px',
+              fontWeight: 700,
+              color: '#ffffff',
+            }}
+          >
+            {`$${symbol}`}
           </div>
           <div
             style={{
-              marginTop: '12px',
-              fontSize: '46px',
-              fontWeight: 800,
+              display: 'flex',
+              fontSize: '22px',
+              color: '#94a3b8',
+              marginTop: '6px',
+            }}
+          >
+            {name.slice(0, 32)}
+          </div>
+          <div
+            style={{
+              display: 'flex',
+              marginTop: '14px',
+              fontSize: '44px',
+              fontWeight: 700,
               color: '#14F195',
             }}
           >
@@ -128,41 +148,42 @@ export async function GET(
           </div>
         </div>
 
-        {/* Metrics 2x2 Grid */}
         <div
           style={{
             display: 'flex',
             flexWrap: 'wrap',
-            gap: '14px',
+            justifyContent: 'space-between',
+            width: '100%',
           }}
         >
-          {[
-            { label: 'POOL LIQUIDITY', val: liqText },
-            { label: '24H VOLUME', val: volText },
-            { label: 'GT TRUST SCORE', val: gtText },
-            { label: 'TOP-10 HOLDERS', val: holderText },
-            { label: 'FULLY DILUTED', val: fdvText },
-            { label: 'ROUTER', val: 'Jupiter Swap V1' },
-          ].map((m) => (
+          {metrics.map((m) => (
             <div
               key={m.label}
               style={{
-                width: '160px',
-                padding: '14px 16px',
-                borderRadius: '16px',
+                width: '164px',
+                marginBottom: '12px',
+                padding: '12px 14px',
+                borderRadius: '14px',
                 backgroundColor: '#0d1320',
                 border: '1px solid #1f2b42',
                 display: 'flex',
                 flexDirection: 'column',
-                gap: '4px',
               }}
             >
-              <span style={{ fontSize: '12px', color: '#94a3b8', fontWeight: 700 }}>
+              <div style={{ display: 'flex', fontSize: '11px', color: '#94a3b8' }}>
                 {m.label}
-              </span>
-              <span style={{ fontSize: '20px', color: '#ffffff', fontWeight: 800 }}>
+              </div>
+              <div
+                style={{
+                  display: 'flex',
+                  fontSize: '19px',
+                  color: '#ffffff',
+                  fontWeight: 700,
+                  marginTop: '4px',
+                }}
+              >
                 {m.val}
-              </span>
+              </div>
             </div>
           ))}
         </div>
