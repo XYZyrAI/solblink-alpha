@@ -3,7 +3,7 @@ import {
   CoinGeckoAnalystClient,
   CoinGeckoApiError,
 } from '@/lib/coingecko-analyst';
-import { buildActionPayload, FALLBACK_BLINK_ICON } from '@/lib/blink-payload';
+import { buildActionPayload } from '@/lib/blink-payload';
 import { isValidSolanaAddress, WRAPPED_SOL_MINT } from '@/lib/solana-onchain';
 
 export const dynamic = 'force-dynamic';
@@ -18,14 +18,12 @@ const ACTIONS_CORS_HEADERS: Record<string, string> = {
   'X-Blockchain-Ids': 'solana:5eykt4UsFv8P8NJdTREpY1vzqKqZKvdp',
 };
 
-const FALLBACK_ICON = FALLBACK_BLINK_ICON;
-
 export async function OPTIONS() {
   return new NextResponse(null, { status: 204, headers: ACTIONS_CORS_HEADERS });
 }
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ mint: string }> }
 ) {
   const { mint } = await context.params;
@@ -36,11 +34,13 @@ export async function GET(
     );
   }
 
+  const origin = new URL(request.url).origin;
   const client = new CoinGeckoAnalystClient();
   try {
-    const [multi, info] = await Promise.all([
+    const [multi, info, holders] = await Promise.all([
       client.getSolanaTokensMulti([mint]),
       client.getSolanaTokenInfo(mint).catch(() => null),
+      client.getSolanaTopHolders(mint).catch(() => null),
     ]);
 
     const token = multi[0];
@@ -55,12 +55,13 @@ export async function GET(
       mint,
       symbol: token?.symbol ?? info?.symbol ?? 'TOKEN',
       name: token?.name ?? info?.name ?? mint,
-      icon: token?.image_url ?? info?.image_url ?? FALLBACK_ICON,
+      icon: `${origin}/api/og/${encodeURIComponent(mint)}`,
       priceUsd: Number(token?.price_usd ?? 0),
       reserveUsd: Number(token?.total_reserve_in_usd ?? 0),
       fdvUsd: token?.fdv_usd ? Number(token.fdv_usd) : null,
       volume24hUsd: Number(token?.volume_usd?.h24 ?? 0),
       gtScore: info?.gt_score ?? null,
+      top10HoldersPct: holders?.top10HoldersPct ?? null,
     });
 
     return NextResponse.json(payload, { headers: ACTIONS_CORS_HEADERS });
@@ -119,7 +120,6 @@ export async function POST(
       ...(jupApiKey ? { 'x-api-key': jupApiKey } : {}),
     };
 
-    // 1. Fetch live Jupiter Swap V1 quote
     const quoteUrl = `${jupBase}/quote?inputMint=${WRAPPED_SOL_MINT}&outputMint=${encodeURIComponent(mint)}&amount=${lamports}&slippageBps=150`;
     const quoteRes = await fetch(quoteUrl, {
       headers: jupApiKey ? { 'x-api-key': jupApiKey } : undefined,
@@ -134,7 +134,6 @@ export async function POST(
     }
     const quoteResponse = await quoteRes.json();
 
-    // 2. Request serialized swap transaction from Jupiter Swap V1
     const swapRes = await fetch(`${jupBase}/swap`, {
       method: 'POST',
       headers: jupHeaders,
@@ -167,7 +166,7 @@ export async function POST(
       {
         type: 'transaction',
         transaction: swapJson.swapTransaction,
-        message: `Swapping ${amountSol} SOL into ${mint.slice(0, 6)}... via Jupiter`,
+        message: `Swapping ${amountSol} SOL into ${mint.slice(0, 6)}... via Jupiter Swap V1`,
       },
       { headers: ACTIONS_CORS_HEADERS }
     );

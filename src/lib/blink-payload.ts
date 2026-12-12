@@ -13,6 +13,7 @@ export function buildActionPayload(params: {
   fdvUsd: number | null;
   volume24hUsd: number;
   gtScore: number | null;
+  top10HoldersPct?: number | null;
 }) {
   const riskNote =
     params.reserveUsd < 25_000
@@ -24,11 +25,16 @@ export function buildActionPayload(params: {
   const gtText =
     params.gtScore !== null ? `GT Score ${params.gtScore.toFixed(0)}/100` : 'GT Pending';
 
+  const holderText =
+    params.top10HoldersPct != null
+      ? ` · Top-10 Hold ${params.top10HoldersPct}%`
+      : '';
+
   return {
     type: 'action',
     icon: params.icon || FALLBACK_BLINK_ICON,
     title: `${params.symbol} (${params.name}) — ${formatCompactUsd(params.priceUsd)}`,
-    description: `${riskNote} · Pool Liq: ${formatCompactUsd(params.reserveUsd)} · FDV: ${formatCompactUsd(params.fdvUsd)} · 24h Vol: ${formatCompactUsd(params.volume24hUsd)} · ${gtText}. Powered by CoinGecko Analyst API.`,
+    description: `${riskNote} · Pool Liq: ${formatCompactUsd(params.reserveUsd)} · FDV: ${formatCompactUsd(params.fdvUsd)} · 24h Vol: ${formatCompactUsd(params.volume24hUsd)} · ${gtText}${holderText}. Powered by CoinGecko Analyst API.`,
     label: `Swap SOL → ${params.symbol}`,
     links: {
       actions: [

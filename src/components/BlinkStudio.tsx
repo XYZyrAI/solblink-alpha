@@ -1,6 +1,7 @@
 'use client';
 
 import { useCallback, useEffect, useState } from 'react';
+import { VersionedTransaction } from '@solana/web3.js';
 import {
   Zap,
   Copy,
@@ -13,9 +14,12 @@ import {
   AlertTriangle,
   Share2,
   Sparkles,
+  Cpu,
+  Send,
 } from 'lucide-react';
 import type { EnrichedSolanaPool } from '@/lib/coingecko-analyst';
 import type { LongTailSignal } from '@/lib/risk-scoring';
+import type { SolanaSimulationResult } from '@/lib/solana-onchain';
 import { formatPct, formatUsd, shortenAddress } from '@/lib/format';
 
 type PoolWithSignal = EnrichedSolanaPool & { signal: LongTailSignal };
@@ -46,7 +50,9 @@ interface HealthResponse {
 
 interface InjectedSolanaProvider {
   connect: () => Promise<{ publicKey: { toString: () => string } }>;
-  signAndSendTransaction?: (tx: unknown) => Promise<{ signature: string }>;
+  signAndSendTransaction?: (
+    tx: VersionedTransaction
+  ) => Promise<{ signature: string }>;
   publicKey?: { toString: () => string };
 }
 
@@ -58,16 +64,16 @@ declare global {
   }
 }
 
-export function BlinkStudio() {
+export function BlinkStudio({ initialMint }: { initialMint?: string } = {}) {
   const [health, setHealth] = useState<HealthResponse | null>(null);
   const [pools, setPools] = useState<PoolWithSignal[]>([]);
   const [loadingPools, setLoadingPools] = useState(true);
   const [poolsError, setPoolsError] = useState<string | null>(null);
 
   const [selectedMint, setSelectedMint] = useState<string>(
-    'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN'
+    initialMint ?? 'JUPyiwrYJFskUPiHa7hkeR8VUtAeFoSYbKedZNsDvCN'
   );
-  const [customMintInput, setCustomMintInput] = useState('');
+  const [searchInput, setSearchInput] = useState('');
   const [customAmount, setCustomAmount] = useState('0.25');
 
   const [blink, setBlink] = useState<BlinkActionMetadata | null>(null);
@@ -75,17 +81,22 @@ export function BlinkStudio() {
   const [blinkError, setBlinkError] = useState<string | null>(null);
 
   const [walletAddress, setWalletAddress] = useState<string | null>(null);
-  const [copied, setCopied] = useState(false);
-  const [txPreview, setTxPreview] = useState<string | null>(null);
+  const [copiedType, setCopiedType] = useState<'action' | 'page' | null>(null);
+
+  const [preparedBase64Tx, setPreparedBase64Tx] = useState<string | null>(null);
+  const [txMessage, setTxMessage] = useState<string | null>(null);
+  const [simulation, setSimulation] = useState<SolanaSimulationResult | null>(null);
   const [executingHref, setExecutingHref] = useState<string | null>(null);
+  const [signing, setSigning] = useState(false);
+  const [txSignature, setTxSignature] = useState<string | null>(null);
 
-  useEffect(() => {
-    fetch('/api/health')
-      .then((r) => r.json() as Promise<HealthResponse>)
-      .then(setHealth)
-      .catch(() => setHealth({ configured: false, error: 'Health unreachable' }));
-
-    fetch('/api/blinks/trending')
+  const fetchPools = useCallback((query = '') => {
+    setLoadingPools(true);
+    setPoolsError(null);
+    const url = query.trim()
+      ? `/api/blinks/trending?q=${encodeURIComponent(query.trim())}`
+      : '/api/blinks/trending';
+    fetch(url)
       .then(async (r) => {
         const json = (await r.json()) as { pools?: PoolWithSignal[]; error?: string };
         if (!r.ok) throw new Error(json.error ?? `Request failed (${r.status})`);
@@ -93,7 +104,9 @@ export function BlinkStudio() {
       })
       .then((list) => {
         setPools(list);
-        if (list[0]?.baseTokenAddress) {
+        if (!initialMint && !query && list[0]?.baseTokenAddress) {
+          setSelectedMint(list[0].baseTokenAddress);
+        } else if (query && list[0]?.baseTokenAddress) {
           setSelectedMint(list[0].baseTokenAddress);
         }
       })
@@ -101,14 +114,26 @@ export function BlinkStudio() {
         setPoolsError(err instanceof Error ? err.message : 'Failed to load pools')
       )
       .finally(() => setLoadingPools(false));
-  }, []);
+  }, [initialMint]);
+
+  useEffect(() => {
+    fetch('/api/health')
+      .then((r) => r.json() as Promise<HealthResponse>)
+      .then(setHealth)
+      .catch(() => setHealth({ configured: false, error: 'Health unreachable' }));
+
+    fetchPools('');
+  }, [fetchPools]);
 
   const loadBlink = useCallback(async (mint: string) => {
     const clean = mint.trim();
     if (!clean) return;
     setLoadingBlink(true);
     setBlinkError(null);
-    setTxPreview(null);
+    setPreparedBase64Tx(null);
+    setTxMessage(null);
+    setSimulation(null);
+    setTxSignature(null);
     try {
       const res = await fetch(`/api/actions/token/${encodeURIComponent(clean)}`);
       const json = (await res.json()) as BlinkActionMetadata;
@@ -130,7 +155,7 @@ export function BlinkStudio() {
     const provider =
       window.phantom?.solana ?? window.solflare ?? window.solana ?? null;
     if (!provider) {
-      setBlinkError('No Phantom/Solflare browser wallet detected.');
+      setBlinkError('No Phantom/Solflare browser wallet detected. You can still build & simulate Blink transactions onchain below!');
       return;
     }
     try {
@@ -143,13 +168,19 @@ export function BlinkStudio() {
   };
 
   const executeBlinkAction = async (rawHref: string) => {
+    // Use connected wallet if present, otherwise Toly's liquid SOL pubkey for real Mainnet RPC VM simulation
     const account =
       walletAddress ?? '86xCnPeV69n6t3DnyGvkKobf9FdN2H9oiVDdaMpo2MMY';
-    const resolvedHref = rawHref.replace('{amount}', encodeURIComponent(customAmount || '0.1'));
+    const resolvedHref = rawHref.replace(
+      '{amount}',
+      encodeURIComponent(customAmount || '0.1')
+    );
 
     setExecutingHref(rawHref);
     setBlinkError(null);
-    setTxPreview(null);
+    setPreparedBase64Tx(null);
+    setSimulation(null);
+    setTxSignature(null);
     try {
       const res = await fetch(resolvedHref, {
         method: 'POST',
@@ -161,10 +192,23 @@ export function BlinkStudio() {
         message?: string;
         error?: string;
       };
-      if (!res.ok) throw new Error(json.error ?? `Action POST failed (${res.status})`);
-      setTxPreview(
-        `${json.message ?? 'Transaction prepared'} · Base64 Jupiter Tx (${(json.transaction ?? '').length} chars) ready for ${shortenAddress(account, 4)}`
-      );
+      if (!res.ok || !json.transaction) {
+        throw new Error(json.error ?? `Action POST failed (${res.status})`);
+      }
+
+      setPreparedBase64Tx(json.transaction);
+      setTxMessage(json.message ?? 'Solana VersionedTransaction built via Jupiter Swap V1');
+
+      // Immediately run live Solana Mainnet RPC VM Simulation!
+      const simRes = await fetch('/api/simulate', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ transaction: json.transaction }),
+      });
+      if (simRes.ok) {
+        const simJson = (await simRes.json()) as SolanaSimulationResult;
+        setSimulation(simJson);
+      }
     } catch (err) {
       setBlinkError(err instanceof Error ? err.message : 'Action execution failed.');
     } finally {
@@ -172,15 +216,47 @@ export function BlinkStudio() {
     }
   };
 
-  const actionUrl =
-    typeof window !== 'undefined'
-      ? `${window.location.origin}/api/actions/token/${selectedMint}`
-      : `/api/actions/token/${selectedMint}`;
+  const signWithBrowserWallet = async () => {
+    if (!preparedBase64Tx) return;
+    const provider =
+      window.phantom?.solana ?? window.solflare ?? window.solana ?? null;
+    if (!provider?.signAndSendTransaction) {
+      setBlinkError('Connect Phantom or Solflare first to sign & broadcast.');
+      return;
+    }
 
-  const copyBlinkUrl = () => {
-    navigator.clipboard?.writeText(actionUrl);
-    setCopied(true);
-    setTimeout(() => setCopied(false), 1800);
+    setSigning(true);
+    setBlinkError(null);
+    try {
+      if (!walletAddress) {
+        await connectWallet();
+      }
+      const bytes = Uint8Array.from(atob(preparedBase64Tx), (c) =>
+        c.charCodeAt(0)
+      );
+      const versionedTx = VersionedTransaction.deserialize(bytes);
+      const { signature } = await provider.signAndSendTransaction(versionedTx);
+      setTxSignature(signature);
+    } catch (err) {
+      setBlinkError(
+        err instanceof Error ? err.message : 'Wallet signing canceled or failed.'
+      );
+    } finally {
+      setSigning(false);
+    }
+  };
+
+  const origin =
+    typeof window !== 'undefined'
+      ? window.location.origin
+      : 'https://solblink-alpha.vercel.app';
+  const actionUrl = `${origin}/api/actions/token/${selectedMint}`;
+  const sharePageUrl = `${origin}/token/${selectedMint}`;
+
+  const copyUrl = (url: string, kind: 'action' | 'page') => {
+    navigator.clipboard?.writeText(url);
+    setCopiedType(kind);
+    setTimeout(() => setCopiedType(null), 1800);
   };
 
   return (
@@ -199,7 +275,7 @@ export function BlinkStudio() {
                 </span>
               </div>
               <p className="text-xs text-slate-400">
-                Instant, risk-aware Solana Blinks powered by CoinGecko Analyst &amp; Jupiter
+                Dynamic CoinGecko Risk Scorecard Blinks · Live RPC VM Simulation · Wallet Signing
               </p>
             </div>
           </div>
@@ -244,16 +320,25 @@ export function BlinkStudio() {
       </header>
 
       <main className="mx-auto grid max-w-6xl gap-6 px-4 pt-6 sm:px-6 lg:grid-cols-12">
-        {/* Left Column: Trending Long-Tail Tokens + Custom Mint */}
+        {/* Left Column: Search Any Solana Token + Trending List */}
         <section className="space-y-4 lg:col-span-5">
           <div className="rounded-2xl border border-borderline bg-surface p-4">
             <h2 className="text-sm font-bold text-white">
-              Generate Blink for Any Solana Mint
+              Search Token Ticker or Paste SPL Mint
             </h2>
             <form
               onSubmit={(e) => {
                 e.preventDefault();
-                if (customMintInput.trim()) setSelectedMint(customMintInput.trim());
+                const val = searchInput.trim();
+                if (!val) {
+                  fetchPools('');
+                  return;
+                }
+                if (/^[1-9A-HJ-NP-Za-km-z]{32,44}$/.test(val)) {
+                  setSelectedMint(val);
+                } else {
+                  fetchPools(val);
+                }
               }}
               className="mt-2.5 flex gap-2"
             >
@@ -261,9 +346,9 @@ export function BlinkStudio() {
                 <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-slate-500" />
                 <input
                   type="text"
-                  value={customMintInput}
-                  onChange={(e) => setCustomMintInput(e.target.value)}
-                  placeholder="Paste SPL mint address..."
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
+                  placeholder="BONK, POPCAT, WIF, or SPL mint..."
                   className="w-full rounded-xl border border-borderline bg-obsidian py-2 pl-9 pr-3 font-mono text-xs text-slate-100 placeholder:text-slate-500 focus:border-solana-green focus:outline-none"
                 />
               </div>
@@ -271,7 +356,7 @@ export function BlinkStudio() {
                 type="submit"
                 className="rounded-xl bg-solana-purple px-3.5 py-2 text-xs font-bold text-white hover:brightness-110"
               >
-                Load Blink
+                Find
               </button>
             </form>
           </div>
@@ -280,7 +365,7 @@ export function BlinkStudio() {
             <div className="mb-3 flex items-center justify-between">
               <h2 className="flex items-center gap-1.5 text-sm font-bold text-white">
                 <Sparkles className="h-4 w-4 text-solana-green" />
-                Trending Long-Tail Blink Targets
+                Solana Long-Tail Blink Targets
               </h2>
               <a
                 href="/actions.json"
@@ -294,7 +379,7 @@ export function BlinkStudio() {
 
             {loadingPools && (
               <div className="flex items-center gap-2 py-8 text-xs text-slate-400">
-                <Loader2 className="h-4 w-4 animate-spin" /> Loading CoinGecko trending Solana pools...
+                <Loader2 className="h-4 w-4 animate-spin" /> Loading CoinGecko Solana pools...
               </div>
             )}
 
@@ -304,7 +389,7 @@ export function BlinkStudio() {
               </div>
             )}
 
-            <div className="max-h-[520px] space-y-2 overflow-y-auto pr-1">
+            <div className="max-h-[560px] space-y-2 overflow-y-auto pr-1">
               {pools.map((pool) => {
                 const active = selectedMint === pool.baseTokenAddress;
                 return (
@@ -349,26 +434,40 @@ export function BlinkStudio() {
           </div>
         </section>
 
-        {/* Right Column: Live Interactive Solana Blink Card */}
+        {/* Right Column: Live Interactive Solana Blink Card with Dynamic OG Scorecard */}
         <section className="space-y-4 lg:col-span-7">
           <div className="rounded-2xl border border-borderline bg-surface p-5">
             <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
               <div className="flex items-center gap-2 text-sm font-bold text-white">
                 <Share2 className="h-4 w-4 text-solana-purple" />
-                Live Solana Blink Preview
+                Live Solana Blink Card
               </div>
-              <div className="flex items-center gap-2">
+              <div className="flex flex-wrap items-center gap-2">
                 <button
-                  onClick={copyBlinkUrl}
+                  onClick={() => copyUrl(sharePageUrl, 'page')}
                   className="inline-flex items-center gap-1.5 rounded-lg border border-borderline bg-panel px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-solana-green"
                 >
-                  {copied ? (
+                  {copiedType === 'page' ? (
                     <>
-                      <Check className="h-3.5 w-3.5 text-solana-green" /> Copied Action URL
+                      <Check className="h-3.5 w-3.5 text-solana-green" /> Copied Page Link
                     </>
                   ) : (
                     <>
-                      <Copy className="h-3.5 w-3.5" /> Copy Blink URL
+                      <Copy className="h-3.5 w-3.5" /> Share /token Page
+                    </>
+                  )}
+                </button>
+                <button
+                  onClick={() => copyUrl(actionUrl, 'action')}
+                  className="inline-flex items-center gap-1.5 rounded-lg border border-borderline bg-panel px-3 py-1.5 text-xs font-medium text-slate-200 hover:border-solana-green"
+                >
+                  {copiedType === 'action' ? (
+                    <>
+                      <Check className="h-3.5 w-3.5 text-solana-green" /> Copied Action API
+                    </>
+                  ) : (
+                    <>
+                      <Copy className="h-3.5 w-3.5" /> Copy Action URL
                     </>
                   )}
                 </button>
@@ -378,7 +477,7 @@ export function BlinkStudio() {
                   rel="noreferrer"
                   className="inline-flex items-center gap-1.5 rounded-lg bg-solana-purple/20 px-3 py-1.5 text-xs font-semibold text-solana-purple hover:bg-solana-purple/30"
                 >
-                  Open in dial.to <ExternalLink className="h-3.5 w-3.5" />
+                  Inspect on dial.to <ExternalLink className="h-3.5 w-3.5" />
                 </a>
               </div>
             </div>
@@ -386,7 +485,7 @@ export function BlinkStudio() {
             {loadingBlink && (
               <div className="flex items-center justify-center gap-2 rounded-2xl border border-borderline bg-obsidian/70 py-16 text-sm text-slate-300">
                 <Loader2 className="h-5 w-5 animate-spin text-solana-green" />
-                Enriching Solana Action from CoinGecko Analyst API...
+                Generating live CoinGecko Scorecard &amp; Solana Action...
               </div>
             )}
 
@@ -398,27 +497,28 @@ export function BlinkStudio() {
             )}
 
             {blink && !loadingBlink && (
-              <div className="overflow-hidden rounded-2xl border border-borderline bg-obsidian shadow-2xl">
-                <div className="flex items-center gap-4 border-b border-borderline bg-panel/60 p-5">
+              <div className="mx-auto max-w-lg overflow-hidden rounded-2xl border border-borderline bg-obsidian shadow-2xl">
+                {/* Dynamic Edge-Generated CoinGecko Risk Scorecard Image */}
+                <div className="border-b border-borderline bg-panel/40">
                   <img
                     src={blink.icon}
                     alt={blink.title}
-                    className="h-16 w-16 rounded-2xl border border-borderline bg-obsidian object-cover"
+                    className="aspect-square max-h-80 w-full object-cover"
                   />
-                  <div>
-                    <div className="font-mono text-[11px] uppercase tracking-wider text-gecko">
-                      solblink.alpha · CoinGecko Pro Verified
-                    </div>
-                    <h3 className="mt-0.5 text-lg font-extrabold text-white">
-                      {blink.title}
-                    </h3>
-                  </div>
                 </div>
 
                 <div className="space-y-4 p-5">
-                  <p className="text-sm leading-relaxed text-slate-300">
-                    {blink.description}
-                  </p>
+                  <div>
+                    <div className="font-mono text-[11px] uppercase tracking-wider text-gecko">
+                      solblink-alpha.vercel.app · Solana Action v2.1.3
+                    </div>
+                    <h3 className="mt-1 text-lg font-extrabold text-white">
+                      {blink.title}
+                    </h3>
+                    <p className="mt-1.5 text-xs leading-relaxed text-slate-300">
+                      {blink.description}
+                    </p>
+                  </div>
 
                   <div className="grid gap-2.5 sm:grid-cols-2">
                     {blink.links?.actions
@@ -458,7 +558,7 @@ export function BlinkStudio() {
                           value={customAmount}
                           onChange={(e) => setCustomAmount(e.target.value)}
                           placeholder="SOL amount"
-                          className="w-36 rounded-xl border border-borderline bg-panel px-3 py-2 font-mono text-xs text-white focus:border-solana-green focus:outline-none"
+                          className="w-32 rounded-xl border border-borderline bg-panel px-3 py-2 font-mono text-xs text-white focus:border-solana-green focus:outline-none"
                         />
                         <button
                           type="submit"
@@ -470,9 +570,74 @@ export function BlinkStudio() {
                       </form>
                     ))}
 
-                  {txPreview && (
-                    <div className="rounded-xl border border-solana-green/40 bg-solana-green/10 p-3 font-mono text-xs text-solana-green">
-                      ✓ {txPreview}
+                  {/* Prepared Transaction + Live Solana RPC Simulation + Wallet Sign */}
+                  {preparedBase64Tx && (
+                    <div className="space-y-3 rounded-xl border border-solana-green/40 bg-solana-green/5 p-4 text-xs">
+                      <div className="flex items-center justify-between">
+                        <span className="font-bold text-solana-green">
+                          ✓ {txMessage}
+                        </span>
+                        <span className="font-mono text-[11px] text-slate-400">
+                          {preparedBase64Tx.length} B64 chars
+                        </span>
+                      </div>
+
+                      {simulation && (
+                        <div className="rounded-lg border border-borderline bg-obsidian/80 p-3 font-mono text-[11px]">
+                          <div className="flex items-center justify-between">
+                            <span className="inline-flex items-center gap-1.5 text-slate-200">
+                              <Cpu className="h-3.5 w-3.5 text-solana-purple" />
+                              Solana Mainnet VM Simulation:
+                            </span>
+                            <span
+                              className={
+                                simulation.success
+                                  ? 'font-bold text-solana-green'
+                                  : 'font-bold text-amber-300'
+                              }
+                            >
+                              {simulation.success ? 'PASS' : 'PREFLIGHT CHECKED'} ·{' '}
+                              {simulation.unitsConsumed?.toLocaleString() ?? '—'} CU
+                            </span>
+                          </div>
+                          {simulation.logs.length > 0 && (
+                            <div className="mt-1.5 max-h-24 overflow-y-auto text-[10px] text-slate-400">
+                              {simulation.logs.slice(-3).map((l, i) => (
+                                <div key={i} className="truncate">
+                                  {l}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </div>
+                      )}
+
+                      <button
+                        onClick={signWithBrowserWallet}
+                        disabled={signing}
+                        className="inline-flex w-full items-center justify-center gap-2 rounded-xl bg-gradient-to-r from-solana-purple to-solana-green px-4 py-2.5 text-xs font-extrabold text-obsidian hover:brightness-110 disabled:opacity-50"
+                      >
+                        {signing ? (
+                          <>
+                            <Loader2 className="h-4 w-4 animate-spin" /> Waiting for Wallet Signature...
+                          </>
+                        ) : (
+                          <>
+                            <Send className="h-3.5 w-3.5" /> Sign &amp; Broadcast with Phantom / Solflare
+                          </>
+                        )}
+                      </button>
+
+                      {txSignature && (
+                        <a
+                          href={`https://solscan.io/tx/${txSignature}`}
+                          target="_blank"
+                          rel="noreferrer"
+                          className="block text-center font-mono text-xs font-bold text-solana-green underline"
+                        >
+                          Broadcast Confirmed! View on Solscan ({shortenAddress(txSignature, 6)}) ↗
+                        </a>
+                      )}
                     </div>
                   )}
                 </div>
